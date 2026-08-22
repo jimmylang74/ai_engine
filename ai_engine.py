@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -163,35 +164,35 @@ def print_raw(text: str, end: str = "") -> None:
 # Verbose Logger
 # ═══════════════════════════════════════════════════════════════════════
 
-_verbose_out: Any = None  # Optional[TextIO] — stderr or an open log file
+_verbose_state = threading.local()  # per-thread verbose destination — concurrent run_engine() calls each own their handle
 _request_seq = 0
 
 
 def _init_verbose(args: argparse.Namespace) -> None:
-    """Configure the verbose-log destination based on CLI args."""
-    global _verbose_out
+    """Configure this thread's verbose-log destination based on CLI args."""
     if args.log:
-        _verbose_out = open(args.log, "a", encoding="utf-8")
+        _verbose_state.out = open(args.log, "a", encoding="utf-8")
     elif args.verbose:
-        _verbose_out = sys.stderr
+        _verbose_state.out = sys.stderr
     else:
-        _verbose_out = None
+        _verbose_state.out = None
 
 
 def _close_verbose() -> None:
-    """Close the verbose-log file if it was opened (not stderr)."""
-    global _verbose_out
-    if _verbose_out is not None and _verbose_out is not sys.stderr:
-        _verbose_out.close()
-        _verbose_out = None
+    """Close this thread's verbose-log file if it was opened (not stderr)."""
+    out = getattr(_verbose_state, "out", None)
+    if out is not None and out is not sys.stderr:
+        out.close()
+    _verbose_state.out = None
 
 
 def vlog(msg: str) -> None:
-    """Write a line to the verbose log (no-op unless --verbose/--log is set)."""
-    if _verbose_out is not None:
+    """Write a line to this thread's verbose log (no-op unless --verbose/--log is set)."""
+    out = getattr(_verbose_state, "out", None)
+    if out is not None:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        _verbose_out.write(f"[{ts}] {msg}\n")
-        _verbose_out.flush()
+        out.write(f"[{ts}] {msg}\n")
+        out.flush()
 
 
 def _format_messages_readable(messages: list[dict[str, Any]]) -> str:
