@@ -164,6 +164,7 @@ def print_raw(text: str, end: str = "") -> None:
 # ═══════════════════════════════════════════════════════════════════════
 
 _verbose_out: Any = None  # Optional[TextIO] — stderr or an open log file
+_request_seq = 0
 
 
 def _init_verbose(args: argparse.Namespace) -> None:
@@ -191,6 +192,39 @@ def vlog(msg: str) -> None:
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         _verbose_out.write(f"[{ts}] {msg}\n")
         _verbose_out.flush()
+
+
+def _format_messages_readable(messages: list[dict[str, Any]]) -> str:
+    """Render chat messages for the verbose log with real newlines preserved.
+
+    json.dumps() escapes newlines inside strings, making message content
+    unreadable in the log — this renders each message verbatim under a
+    role header instead.
+    """
+    blocks: list[str] = []
+    for i, m in enumerate(messages):
+        role = m.get("role", "?")
+        parts = [f"─────── message[{i}] role={role} ───────"]
+        content = m.get("content")
+        if isinstance(content, str) and content:
+            parts.append(content)
+        elif isinstance(content, list):
+            # Multi-part content: text parts verbatim, others as compact JSON.
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    parts.append(str(part.get("text", "")))
+                else:
+                    parts.append(json.dumps(part, ensure_ascii=False))
+        for tc in m.get("tool_calls") or []:
+            func = tc.get("function", {}) if isinstance(tc, dict) else {}
+            parts.append(
+                f"[tool_call] id={tc.get('id', '')} name={func.get('name', '')}\n"
+                f"{func.get('arguments', '')}"
+            )
+        if len(parts) == 1:
+            parts.append("(no content)")
+        blocks.append("\n".join(parts))
+    return "\n\n".join(blocks)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -412,28 +446,48 @@ def handle_stream(
         idle → tool_call → [assistant | done]
     """
     # State
-    phase: str = "idle"  # idle | thinking | assistant | tool_call
+    phase: str | None = "idle"  # idle | thinking | assistant | tool_call
     current_tool: dict[str, Any] | None = None
     assistant_parts: list[str] = []
     thinking_parts: list[str] = []
     finish_reason: str | None = None
 
-    def close_phase(next_phase: str) -> None:
+    def close_phase(next_phase: str | None) -> None:
         """Emit end events for the current phase before transitioning."""
         nonlocal phase
         if phase == "thinking":
+            if thinking_parts:
+                vlog(f"[RECV] thinking: {''.join(thinking_parts)}")
+                thinking_parts.clear()
             if is_events:
                 emit_event({"type": "thinking_end"})
         elif phase == "assistant":
             if is_events and assistant_parts:
                 emit_event({"type": "assistant_end"})
+            if assistant_parts:
+                vlog(f"[RECV] assistant: {''.join(assistant_parts)}")
+                assistant_parts.clear()
         elif phase == "tool_call" and current_tool:
+            flush_tool_log()
             if is_events:
                 emit_event({
                     "type": "tool_call_end",
                     "id": current_tool["id"],
                 })
         phase = next_phase
+
+    def flush_tool_log() -> None:
+        """Log accumulated arguments as one coherent block.
+
+        Clears ``current_tool["arguments"]`` so consecutive flushes
+        (new tool call starting, phase closing) never double-log.
+        """
+        if current_tool and current_tool["arguments"]:
+            vlog(
+                f"[RECV] tool_call: id={current_tool['id']} "
+                f"name={current_tool['name']} arguments={current_tool['arguments']}"
+            )
+            current_tool["arguments"] = ""
 
     for chunk in response:
         # ── Usage embedded in a no-choice chunk (some providers) ──────
@@ -462,7 +516,6 @@ def handle_stream(
 
             if phase == "thinking":
                 thinking_parts.append(reasoning)
-                vlog(f"[RECV] thinking_delta: {reasoning}")
                 if is_events:
                     emit_event({"type": "thinking_delta", "delta": reasoning})
                 else:
@@ -483,7 +536,10 @@ def handle_stream(
                 func = getattr(tc, "function", None)
 
                 if tc_id:
-                    # Beginning of a brand-new tool call
+                    # Beginning of a brand-new tool call — flush the
+                    # previous one's arguments first (consecutive calls
+                    # stay in tool_call phase, close_phase won't fire).
+                    flush_tool_log()
                     current_tool = {"id": tc_id, "name": "", "arguments": ""}
                     name = getattr(func, "name", "") if func else ""
                     current_tool["name"] = name
@@ -495,7 +551,6 @@ def handle_stream(
                 tc_args = getattr(func, "arguments", "") if func else ""
                 if tc_args and current_tool:
                     current_tool["arguments"] += tc_args
-                    vlog(f"[RECV] tool_call_delta: id={current_tool['id']} delta={tc_args}")
                     if is_events:
                         emit_event({
                             "type": "tool_call_delta",
@@ -517,7 +572,6 @@ def handle_stream(
 
             if phase == "assistant":
                 assistant_parts.append(content)
-                vlog(f"[RECV] assistant_delta: {content}")
                 if is_events:
                     emit_event({"type": "assistant_delta", "delta": content})
                 else:
@@ -527,18 +581,7 @@ def handle_stream(
             break
 
     # ── Close all open phases ─────────────────────────────────────────
-    if phase == "thinking":
-        if is_events:
-            emit_event({"type": "thinking_end"})
-    elif phase == "assistant":
-        if is_events and assistant_parts:
-            emit_event({"type": "assistant_end"})
-    elif phase == "tool_call" and current_tool:
-        if is_events:
-            emit_event({
-                "type": "tool_call_end",
-                "id": current_tool["id"],
-            })
+    close_phase(None)
 
     finish_reason = finish_reason or "stop"
     vlog(f"[RECV] finish_reason={finish_reason}")
@@ -643,6 +686,10 @@ def handle_non_stream(response: Any, is_events: bool) -> None:  # litellm ModelR
 def run_engine(args: argparse.Namespace) -> None:
     import litellm
 
+    global _request_seq
+    _request_seq += 1
+    vlog(f"══════════════════════════ Request #{_request_seq} ══════════════════════════")
+
     provider_info = PROVIDER_REGISTRY[args.provider]
     litellm_model = f"{provider_info.litellm_name}/{args.model}"
     messages = build_messages(args)
@@ -657,7 +704,7 @@ def run_engine(args: argparse.Namespace) -> None:
 
     vlog(f"[SEND] model={litellm_model} temperature={temperature} top_p={top_p}")
     vlog(f"[SEND] api_base={args.endpoint}")
-    vlog(f"[SEND] messages={json.dumps(messages, ensure_ascii=False, indent=2)}")
+    vlog(f"[SEND] messages:\n{_format_messages_readable(messages)}")
 
     # LiteLLM global config
     litellm.drop_params = True  # silently drop unsupported params
