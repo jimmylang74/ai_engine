@@ -147,17 +147,32 @@ def read_file(path: str) -> str:
         return f.read()
 
 
+_output_state = threading.local()
+
+
+def set_output_sink(sink: Any) -> None:
+    """Public API: route this call's output to a write()/flush() sink; None restores stdout."""
+    _output_state.sink = sink
+
+
+def get_output_sink() -> Any:
+    """Return this thread's output sink, or None when output goes to stdout."""
+    return getattr(_output_state, "sink", None)
+
+
 def emit_event(event: dict[str, Any]) -> None:
-    """Print one NDJSON event line to stdout (flush immediately)."""
-    sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    """Emit one NDJSON event line to the active output (sink when set, else stdout)."""
+    out = get_output_sink() or sys.stdout
+    out.write(json.dumps(event, ensure_ascii=False) + "\n")
+    out.flush()
 
 
 def print_raw(text: str, end: str = "") -> None:
-    """Print raw text to stdout (no newline by default)."""
-    sys.stdout.write(text)
-    sys.stdout.write(end)
-    sys.stdout.flush()
+    """Print raw text to the active output (no newline by default)."""
+    out = get_output_sink() or sys.stdout
+    out.write(text)
+    out.write(end)
+    out.flush()
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -339,6 +354,14 @@ Examples:
         help="Output style (default: %(default)s). "
         "'raw' — plain streaming text (backward compatible). "
         "'events' — NDJSON event stream (programmatic).",
+    )
+    parser.add_argument(
+        "--sink",
+        metavar="SINK",
+        default=None,
+        help="Output target override for programmatic use: a write()/flush() "
+        "object assigned to args.sink before run_engine(); events then go to "
+        "the sink instead of stdout. Plain CLI runs always write to stdout.",
     )
     parser.add_argument(
         "--verbose",
@@ -685,6 +708,19 @@ def handle_non_stream(response: Any, is_events: bool) -> None:  # litellm ModelR
 
 
 def run_engine(args: argparse.Namespace) -> None:
+    """Run one request with ``args.sink`` as output target; always restores stdout.
+
+    ``--sink`` carries a write()/flush() object injected by in-process callers;
+    absent/None keeps the default stdout behavior.
+    """
+    set_output_sink(getattr(args, "sink", None))
+    try:
+        _run_engine_impl(args)
+    finally:
+        set_output_sink(None)
+
+
+def _run_engine_impl(args: argparse.Namespace) -> None:
     import litellm
 
     global _request_seq

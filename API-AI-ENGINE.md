@@ -20,13 +20,14 @@ Agent / App
     LLM Backend (Ollama / OpenAI / Anthropic / Gemini / …)
          │
          ▼
-    stdout (raw text 或 NDJSON events)
+     stdout 或调用方注入的 sink
+     (raw text 或 NDJSON events)
 ```
 
 ### 设计原则
 
 - **无状态**: `ai_engine.py` 不维护 LLM state（不管理 conversation history）。每次调用只发送单轮 messages，streaming 输出完成后即退出。
-- **单一输出通道**: 所有输出走 stdout。调用者通过 `--output-format` 切换 raw / events 格式。
+- **单一输出协议，双输出目标**: 输出内容只有 raw / events 两种格式；目标默认为 stdout，进程内嵌入时可通过 `args.sink` 重定向到任意具备 `write()`/`flush()` 的对象（按线程隔离，并发安全，见「Python Import API」）。
 - **诊断输出**: 诊断信息、警告默认走 stderr；通过 `--verbose` 可以输出详细的请求/响应日志，`--log <file>` 则重定向到文件。
 - **错误输出**: 错误信息打印到 stderr；调用者可以 `2>/dev/null` 屏蔽。
 
@@ -63,6 +64,7 @@ Agent / App
 |------|------|--------|------|
 | `--no-stream` | bool | `False` | 关闭 streaming，等完整响应再输出。 |
 | `--output-format` | str | `raw` | `raw` — 纯文本流（向后兼容）；`events` — NDJSON 事件流（程序化调用）。 |
+| `--sink` | writable | `None` | 仅程序化使用：进程内调用方将具备 `write()`/`flush()` 的对象赋给 `args.sink`，输出改写至该对象而非 stdout。普通 CLI 运行不传此参数，始终写 stdout。 |
 
 ### 调试日志
 
@@ -403,7 +405,7 @@ Token 用量信息（部分模型不提供，此时不会产生该事件）。
 | `type` | string | 固定为 `done` |
 | `finish_reason` | string | 结束原因。可能值：`stop`、`length`、`tool_calls`、`error` 等。 |
 
-若请求过程中发生异常，`finish_reason` 为 `"error"`，且错误信息会打印到 stderr（`events` 模式下 `done` 事件仍会输出）：
+若请求过程中发生异常，`finish_reason` 为 `"error"`，且错误文本会随活动输出通道输出（默认 stdout；设置了 `sink` 时写入 sink。`--verbose` 的诊断日志走 stderr）。`events` 模式下 `done` 事件仍会输出：
 
 ```json
 {"type":"done","finish_reason":"error"}
@@ -544,6 +546,36 @@ for i, text in enumerate(messages, 1):
 首次调用包含 LiteLLM import 开销；后续调用跳过加载（Python 在 `sys.modules` 中缓存模块）。
 
 完整示例：[example_import.py](example_import.py)
+
+#### 进程内嵌入：用 sink 收集输出
+
+进程内调用时，将任意具备 `write()`/`flush()` 的对象（如 `io.StringIO`、日志文件、包装器）赋给 `args.sink`，所有 raw 文本与 NDJSON 事件改写至该对象，stdout 保持干净：
+
+```python
+import io
+from ai_engine import run_engine
+from argparse import Namespace
+
+sink = io.StringIO()
+run_engine(Namespace(
+    provider="ollama_native", model="qwen3.5:27b",
+    endpoint="http://192.168.10.39:11434", api_key=None,
+    system_prompt_file=None, system_prompt=None,
+    user_prompt_file=None, user_prompt="hello",
+    no_stream=True, output_format="events",
+    get_provider=False, verbose=False, log=None,
+    sink=sink,
+))
+
+for line in sink.getvalue().splitlines():
+    print(line)   # 每行一个 NDJSON 事件
+```
+
+要点：
+
+- `sink` 是鸭子类型契约——只需 `write(str)` + `flush()`，不要求特定类。
+- 输出目标按**线程局部**存储：`run_engine()` 入口设置、返回时自动恢复 stdout，多线程各自传入不同 `sink` 即可并发调用，互不污染（无需外部加锁）。
+- `--stdin` 长驻模式等未提供 `sink` 的路径行为完全不变，仍写 stdout。
 
 ### 8. 进程式消费（Python subprocess）
 
@@ -735,7 +767,7 @@ default_endpoint=$(echo "$providers" | python3 -c "import sys,json; print(json.l
 
 ### Q: 如何判断响应对应哪个请求？
 
-`ai_engine.py` 是单请求-单响应的。每个进程实例处理一个请求并退出。如果需要并发，上层启动多个子进程即可。
+`ai_engine.py` 是单请求-单响应的：每个 CLI 进程实例处理一个请求并退出。并发有两种方式——上层启动多个子进程（传统做法），或在**同一进程内多线程直接调用 `run_engine()` 并各自传入独立的 `args.sink`**（输出目标按线程隔离，互不污染）。
 
 ### Q: 部分模型的 `reasoning_tokens` 始终为 0？
 

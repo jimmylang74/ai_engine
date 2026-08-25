@@ -75,6 +75,8 @@ python3 ai_engine.py --output-format raw --user-prompt "hello"
 python3 ai_engine.py --output-format events --user-prompt "hello"
 ```
 
+Both formats go to stdout by default. When embedding `ai_engine` in-process, you can redirect all output to any `write()`/`flush()` object via `args.sink` (thread-local, concurrency-safe) — see the [Python Import API](#python-import-api) section.
+
 ### Debugging / Verbose Logging
 
 ```bash
@@ -202,6 +204,32 @@ First call includes LiteLLM import overhead; subsequent calls skip it because Py
 
 Full example: [example_import.py](example_import.py)
 
+### Collecting Output with a Sink
+
+When calling `run_engine()` in-process, assign any object with `write(str)` and `flush()` to `args.sink` — all raw text and NDJSON events go to the sink instead of stdout:
+
+```python
+import io
+from ai_engine import run_engine
+from argparse import Namespace
+
+sink = io.StringIO()
+run_engine(Namespace(
+    provider="ollama_native", model="qwen3.5:27b",
+    endpoint="http://192.168.10.39:11434", api_key=None,
+    system_prompt_file=None, system_prompt=None,
+    user_prompt_file=None, user_prompt="hello",
+    no_stream=True, output_format="events",
+    get_provider=False, verbose=False, log=None,
+    sink=sink,
+))
+
+for line in sink.getvalue().splitlines():
+    print(line)   # one NDJSON event per line
+```
+
+The sink is duck-typed (`write()` + `flush()` is the whole contract) and stored thread-locally: `run_engine()` sets it on entry and restores stdout on return, so multiple threads can call `run_engine()` concurrently, each with its own sink, without any locking. Omitting `sink` keeps the default stdout behavior.
+
 ## Subprocess Long-Running Mode (`--stdin`)
 
 Start a persistent `ai_engine.py` process that reads JSON requests from stdin, avoiding repeated LiteLLM import overhead:
@@ -268,8 +296,8 @@ python3 ai_engine.py --user-prompt "hello"
 ```
                     ┌─────────────────────┐
   prompt ──┐        │                     │
-           ├───────►│   ai_engine.py      │────► raw text (stdout)
-  content ─┘        │                     │────► NDJSON events (stdout)
+           ├───────►│   ai_engine.py      │────► raw text (stdout or caller sink)
+  content ─┘        │                     │────► NDJSON events (stdout or caller sink)
                     │  ┌───────────────┐  │
                     │  │  LiteLLM      │  │
                     │  │  Provider     │  │
