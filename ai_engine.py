@@ -728,6 +728,19 @@ def _run_engine_impl(args: argparse.Namespace) -> None:
     vlog(f"══════════════════════════ Request #{_request_seq} ══════════════════════════")
 
     provider_info = PROVIDER_REGISTRY[args.provider]
+    endpoint = (args.endpoint or "").rstrip("/")
+    api_key = args.api_key
+    # OpenAI-compatible providers (e.g. llama.cpp/vLLM/custom_openai) expect an
+    # /v1 base URL. Auto-append when missing to avoid 404s from LiteLLM.
+    if provider_info.litellm_name == "openai" and endpoint and not endpoint.endswith("/v1"):
+        endpoint = endpoint + "/v1"
+    # LiteLLM's OpenAI provider validates credentials before the request even
+    # for local no-auth servers. Inject a harmless placeholder when no key and
+    # no OPENAI_API_KEY env is present (non-official endpoints only).
+    if not api_key and provider_info.litellm_name == "openai" and not os.environ.get("OPENAI_API_KEY"):
+        if args.provider == "custom_openai" or "api.openai.com" not in (endpoint or ""):
+            api_key = "sk-no-key-required"
+
     litellm_model = f"{provider_info.litellm_name}/{args.model}"
     messages = build_messages(args)
     stream = not args.no_stream
@@ -740,7 +753,7 @@ def _run_engine_impl(args: argparse.Namespace) -> None:
     top_p = getattr(args, "top_p", 0.9)
 
     vlog(f"[SEND] model={litellm_model} temperature={temperature} top_p={top_p}")
-    vlog(f"[SEND] api_base={args.endpoint}")
+    vlog(f"[SEND] api_base={endpoint}")
     vlog(f"[SEND] messages:\n{_format_messages_readable(messages)}")
 
     # LiteLLM global config
@@ -750,10 +763,10 @@ def _run_engine_impl(args: argparse.Namespace) -> None:
         "model": litellm_model,
         "messages": messages,
         "stream": stream,
-        "api_base": args.endpoint,
+        "api_base": endpoint,
     }
-    if args.api_key:
-        kwargs["api_key"] = args.api_key
+    if api_key:
+        kwargs["api_key"] = api_key
 
     kwargs["temperature"] = temperature
     kwargs["top_p"] = top_p
