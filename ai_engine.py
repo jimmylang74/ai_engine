@@ -314,6 +314,15 @@ Examples:
         help="Nucleus sampling top_p (default: %(default)s). "
         "Only applied when the provider supports it; unsupported params are silently dropped.",
     )
+    sampling_group.add_argument(
+        "--reasoning-effort",
+        dest="reasoning_effort",
+        default=None,
+        help="Thinking/reasoning effort level: none/low/high/xhigh "
+        "(default: unset — the parameter is omitted entirely and the model's "
+        "default thinking behavior applies). Only applied when the provider "
+        "supports it.",
+    )
 
     # ── Prompt Input ─────────────────────────────────────────────────
     prompt_group = parser.add_argument_group("Prompt Input (system prompt)")
@@ -751,8 +760,11 @@ def _run_engine_impl(args: argparse.Namespace) -> None:
     # callers that build a Namespace without these fields (defaults apply).
     temperature = getattr(args, "temperature", 0.2)
     top_p = getattr(args, "top_p", 0.9)
+    # Thinking effort: None/empty → omit the parameter entirely so the
+    # provider uses its own default thinking behavior.
+    reasoning_effort = getattr(args, "reasoning_effort", None) or None
 
-    vlog(f"[SEND] model={litellm_model} temperature={temperature} top_p={top_p}")
+    vlog(f"[SEND] model={litellm_model} temperature={temperature} top_p={top_p} reasoning_effort={reasoning_effort or '(unset)'}")
     vlog(f"[SEND] api_base={endpoint}")
     vlog(f"[SEND] messages:\n{_format_messages_readable(messages)}")
 
@@ -770,6 +782,18 @@ def _run_engine_impl(args: argparse.Namespace) -> None:
 
     kwargs["temperature"] = temperature
     kwargs["top_p"] = top_p
+    if reasoning_effort:
+        # OpenAI-compatible providers: litellm only forwards reasoning_effort
+        # natively for models it recognizes as reasoning-capable (e.g. the
+        # o-series). For custom endpoints (llama.cpp/vLLM/…) the native kwarg
+        # would be silently dropped by drop_params before reaching the HTTP
+        # layer. extra_body bypasses litellm's param filtering and is merged
+        # verbatim into the OpenAI request body. Other providers keep the
+        # native kwarg (best-effort; dropped when unsupported).
+        if provider_info.litellm_name == "openai":
+            kwargs["extra_body"] = {"reasoning_effort": reasoning_effort}
+        else:
+            kwargs["reasoning_effort"] = reasoning_effort
 
     vlog(f"[SEND] kwargs={json.dumps({k: v for k, v in kwargs.items() if k != 'messages'}, ensure_ascii=False, indent=2)}")
 
@@ -828,6 +852,7 @@ def main() -> None:
                 api_key=req.get("api_key", args.api_key),
                 temperature=req.get("temperature", getattr(args, "temperature", 0.2)),
                 top_p=req.get("top_p", getattr(args, "top_p", 0.9)),
+                reasoning_effort=req.get("reasoning_effort", getattr(args, "reasoning_effort", None)),
                 system_prompt_file=req.get("system_prompt_file", args.system_prompt_file),
                 system_prompt=req.get("system_prompt", args.system_prompt),
                 user_prompt_file=req.get("user_prompt_file", args.user_prompt_file),
